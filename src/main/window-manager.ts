@@ -5,6 +5,17 @@ import { join } from 'path';
 import { is } from '@electron-toolkit/utils';
 
 const isMac = process.platform === 'darwin';
+const isWin = process.platform === 'win32';
+// { forward: true } is an X11 input-shape feature — on Wayland it causes compositor crashes.
+const isWayland =
+  process.platform === 'linux' &&
+  (!!process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === 'wayland');
+
+// If the renderer stops painting (e.g. Chromium throttles an occluded or
+// software-rendered window), its rAF-gated handshake replies never arrive.
+// After this delay the mode change proceeds anyway so the app can never get
+// stuck mid-transition, invisible or click-through.
+const HANDSHAKE_FALLBACK_MS = 2000;
 
 export class WindowManager {
   private window: BrowserWindow | null = null;
@@ -23,8 +34,13 @@ export class WindowManager {
   // Track if mouse events are forcibly ignored
   private forceIgnoreMouse = false;
 
+  private continueFallback: ReturnType<typeof setTimeout> | null = null;
+
+  private opacityFallback: ReturnType<typeof setTimeout> | null = null;
+
   constructor() {
     ipcMain.on('renderer-ready-for-mode-change', (_event, newMode) => {
+      this.clearContinueFallback();
       if (newMode === 'pet') {
         setTimeout(() => {
           this.continueSetWindowModePet();
@@ -37,6 +53,7 @@ export class WindowManager {
     });
 
     ipcMain.on('mode-change-rendered', () => {
+      this.clearOpacityFallback();
       this.window?.setOpacity(1);
     });
 
@@ -59,7 +76,10 @@ export class WindowManager {
       height: 670,
       show: false,
       transparent: true,
-      backgroundColor: '#ffffff',
+      // Transparent from creation: switching backgroundColor mid-session is
+      // unreliable on Windows DWM, which left pet mode opaque. Windowed-mode
+      // visuals are fully painted by the renderer.
+      backgroundColor: '#00000000',
       autoHideMenuBar: true,
       frame: false,
       icon: process.platform === 'win32'
@@ -71,6 +91,9 @@ export class WindowManager {
         sandbox: false,
         contextIsolation: true,
         nodeIntegration: true,
+        // The mode-change handshake relies on requestAnimationFrame firing
+        // even while Chromium considers the window hidden or occluded.
+        backgroundThrottling: false,
       },
       hasShadow: false,
       paintWhenInitiallyHidden: true,
@@ -136,8 +159,25 @@ export class WindowManager {
     }
   }
 
+  private clearContinueFallback(): void {
+    if (this.continueFallback) {
+      clearTimeout(this.continueFallback);
+      this.continueFallback = null;
+    }
+  }
+
+  private clearOpacityFallback(): void {
+    if (this.opacityFallback) {
+      clearTimeout(this.opacityFallback);
+      this.opacityFallback = null;
+    }
+  }
+
   setWindowMode(mode: 'window' | 'pet'): void {
     if (!this.window) return;
+
+    this.clearContinueFallback();
+    this.clearOpacityFallback();
 
     this.currentMode = mode;
     this.window.setOpacity(0);
@@ -147,6 +187,15 @@ export class WindowManager {
     } else {
       this.setWindowModePet();
     }
+
+    this.continueFallback = setTimeout(() => {
+      this.continueFallback = null;
+      if (mode === 'window') {
+        this.continueSetWindowModeWindow();
+      } else {
+        this.continueSetWindowModePet();
+      }
+    }, HANDSHAKE_FALLBACK_MS);
   }
 
   private setWindowModeWindow(): void {
@@ -159,7 +208,6 @@ export class WindowManager {
     this.window.setFocusable(true);
     this.window.setAlwaysOnTop(false);
 
-    this.window.setBackgroundColor('#ffffff');
     this.window.webContents.send('pre-mode-changed', 'window');
   }
 
@@ -179,9 +227,13 @@ export class WindowManager {
       });
     }
 
-    this.window?.setIgnoreMouseEvents(false, { forward: true });
+    this.applyIgnoreMouseEvents(false);
+
+    this.window.show();
+    this.window.focus();
 
     this.window.webContents.send('mode-changed', 'window');
+    this.armOpacityFallback();
   }
 
   private setWindowModePet(): void {
@@ -192,8 +244,6 @@ export class WindowManager {
     if (this.window.isFullScreen()) {
       this.window.setFullScreen(false);
     }
-
-    this.window.setBackgroundColor('#00000000');
 
     this.window.setAlwaysOnTop(true, 'screen-saver');
     this.window.setPosition(0, 0);
@@ -226,33 +276,54 @@ export class WindowManager {
     if (isMac) this.window.setWindowButtonVisibility(false);
     this.window.setResizable(false);
     this.window.setSkipTaskbar(true);
-    this.window.setFocusable(false);
+    // On Windows, setFocusable(false) adds WS_EX_NOACTIVATE which prevents
+    // forwarded WM_MOUSEMOVE from reaching Chromium, breaking hover detection.
+    // Windows doesn't need it — setIgnoreMouseEvents passes clicks through anyway.
+    if (!isWin) this.window.setFocusable(false);
 
     if (isMac) {
-      this.window.setIgnoreMouseEvents(true);
       this.window.setVisibleOnAllWorkspaces(true, {
         visibleOnFullScreen: true,
       });
-    } else {
-      this.window.setIgnoreMouseEvents(true, { forward: true });
     }
 
+    this.applyIgnoreMouseEvents(true);
+
     this.window.webContents.send('mode-changed', 'pet');
+    this.armOpacityFallback();
   }
-  
+
+  // The renderer confirms the new layout painted via 'mode-change-rendered',
+  // which restores opacity. If that reply never comes, restore it anyway —
+  // a permanently invisible window is worse than a one-frame layout glitch.
+  private armOpacityFallback(): void {
+    this.clearOpacityFallback();
+    this.opacityFallback = setTimeout(() => {
+      this.opacityFallback = null;
+      this.window?.setOpacity(1);
+    }, HANDSHAKE_FALLBACK_MS);
+  }
+
   getWindow(): BrowserWindow | null {
     return this.window;
   }
 
-  setIgnoreMouseEvents(ignore: boolean): void {
+  // Applies setIgnoreMouseEvents with platform-correct options.
+  // { forward: true } is an X11 input-shape feature:
+  //   macOS — unsupported flag, omit
+  //   Wayland — supported by protocol but causes compositor crashes in practice, omit
+  //   Windows / X11 — required for hover detection to keep working while clicks pass through
+  private applyIgnoreMouseEvents(ignore: boolean): void {
     if (!this.window) return;
-
-    if (isMac) {
+    if (isMac || isWayland) {
       this.window.setIgnoreMouseEvents(ignore);
-      // this.window.setIgnoreMouseEvents(ignore, { forward: true });
     } else {
       this.window.setIgnoreMouseEvents(ignore, { forward: true });
     }
+  }
+
+  setIgnoreMouseEvents(ignore: boolean): void {
+    this.applyIgnoreMouseEvents(ignore);
   }
 
   maximizeWindow(): void {
@@ -295,11 +366,7 @@ export class WindowManager {
 
     if (this.window) {
       const shouldIgnore = this.hoveringComponents.size === 0;
-      if (isMac) {
-        this.window.setIgnoreMouseEvents(shouldIgnore);
-      } else {
-        this.window.setIgnoreMouseEvents(shouldIgnore, { forward: true });
-      }
+      this.applyIgnoreMouseEvents(shouldIgnore);
       if (!shouldIgnore) {
         this.window.setFocusable(true);
       }
@@ -312,19 +379,10 @@ export class WindowManager {
 
     // Apply the new setting immediately
     if (this.forceIgnoreMouse) {
-      if (isMac) {
-        this.window?.setIgnoreMouseEvents(true);
-      } else {
-        this.window?.setIgnoreMouseEvents(true, { forward: true });
-      }
+      this.applyIgnoreMouseEvents(true);
     } else {
       // Reapply normal behavior based on hovering components
-      const shouldIgnore = this.hoveringComponents.size === 0;
-      if (isMac) {
-        this.window?.setIgnoreMouseEvents(shouldIgnore);
-      } else {
-        this.window?.setIgnoreMouseEvents(shouldIgnore, { forward: true });
-      }
+      this.applyIgnoreMouseEvents(this.hoveringComponents.size === 0);
     }
 
     // Notify renderer about the change

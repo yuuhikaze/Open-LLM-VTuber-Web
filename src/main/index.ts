@@ -4,6 +4,13 @@ import { electronApp, optimizer } from "@electron-toolkit/utils";
 import { WindowManager } from "./window-manager";
 import { MenuManager } from "./menu-manager";
 
+// On Windows, Chromium's native window occlusion tracker can decide the
+// transparent click-through pet-mode window is occluded and pause the
+// renderer, freezing the avatar and stalling the mode-change handshake.
+if (process.platform === "win32") {
+  app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+}
+
 let windowManager: WindowManager;
 let menuManager: MenuManager;
 let isQuitting = false;
