@@ -180,7 +180,11 @@ export class WindowManager {
     this.clearOpacityFallback();
 
     this.currentMode = mode;
-    this.window.setOpacity(0);
+    // Hide the transition flicker — except on Windows, where dropping a
+    // transparent window's opacity to 0 can permanently stall DWM composition
+    // (observed under virtualized/software rendering: the surface never
+    // updates again and the app appears frozen).
+    if (!isWin) this.window.setOpacity(0);
 
     if (mode === 'window') {
       this.setWindowModeWindow();
@@ -266,11 +270,14 @@ export class WindowManager {
 
     // Resize and position the window to cover the entire virtual screen
     // so the avatar is not clipped when dragged to a second monitor.
+    // On Windows, a transparent window sized exactly to the screen triggers
+    // the DWM fullscreen optimization, which disables composition for it —
+    // the window freezes on its last frame. Staying 1px short avoids it.
     this.window.setBounds({
       x: minX,
       y: minY,
       width: combinedWidth,
-      height: combinedHeight,
+      height: isWin ? combinedHeight - 1 : combinedHeight,
     });
 
     if (isMac) this.window.setWindowButtonVisibility(false);
